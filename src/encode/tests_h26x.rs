@@ -99,8 +99,8 @@ fn h264_levels_by_size_and_rate() {
     assert_eq!(h264_level_for(1280, 720, 30.0).amf_value, 31);
     assert_eq!(
         h264_level_for(640, 480, 30.0).amf_value,
-        30,
-        "the table starts at 3.0"
+        31,
+        "the table starts at 3.1"
     );
     assert_eq!(
         h264_level_for(7680, 4320, 120.0).amf_value,

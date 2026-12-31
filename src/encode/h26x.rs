@@ -315,12 +315,15 @@ pub(super) const HEVC_PLAN: CodecPlan = CodecPlan {
 
 // ─── Levels ───────────────────────────────────────────────────────
 
-/// H.264 levels 3.0 and up: `(AMF_H264_LEVEL__x, MaxMBPS, MaxFS, MaxBR kbit/s
+/// H.264 levels 3.1 and up: `(AMF_H264_LEVEL__x, MaxMBPS, MaxFS, MaxBR kbit/s
 /// for Main)`. Table A-1 of ITU-T H.264; the AMF enum value is `10 × level`
 /// (`VideoEncoderVCE.h:78-89`). High profile's bitrate limit is 1.25 × Main
 /// (`cpbBrVclFactor` 1250 vs 1000, H.264 A.3.1).
+///
+/// Not 3.0: the encoder of a Polaris card (seen on an RX 550, AMF 1.4.32) takes
+/// that value without an error, ignores it, and labels a 480p stream 4.2, which
+/// an old player may refuse. It honours 3.1.
 const H264_LEVELS: &[(i64, u64, u64, u64)] = &[
-    (30, 40_500, 1_620, 10_000),
     (31, 108_000, 3_600, 14_000),
     (32, 216_000, 5_120, 20_000),
     (40, 245_760, 8_192, 20_000),
