@@ -165,7 +165,6 @@ pub(crate) struct AmfRuntime {
     #[cfg(not(windows))]
     _vulkan_device: Option<crate::vulkan::VulkanDevice>,
     /// Declared last: it provides the code behind every vtable pointer.
-    #[cfg_attr(windows, allow(dead_code))]
     lib: libloading::Library,
 }
 
@@ -179,27 +178,60 @@ unsafe impl Send for AmfRuntime {}
 #[cfg(not(windows))]
 const DECODES_FROM: u64 = amf_make_version(1, 4, 34, 0);
 
+/// A version as AMD writes it: `1.4.32`.
+fn dotted(version: u64) -> String {
+    let part = |shift: u32| (version >> shift) & 0xFFFF;
+    format!("{}.{}.{}", part(48), part(32), part(16))
+}
+
+/// An AMF runtime that started on a card.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Installed {
+    /// The runtime's version, `1.4.32`, when it tells.
+    pub version: Option<String>,
+    /// Why this crate does not decode with it, if it does not.
+    pub no_decoding: Option<String>,
+}
+
+/// Whether AMD's runtime library is on this machine.
+#[must_use]
+pub fn is_installed() -> bool {
+    load_library().is_ok()
+}
+
+/// Starts AMF on a card, by its number among AMD's, and says what it is.
+///
+/// # Errors
+///
+/// When the library is not there, or does not start on the card.
+pub fn installed(vendor_index: u32) -> Result<Installed> {
+    let runtime = AmfRuntime::open(vendor_index)?;
+    Ok(Installed {
+        version: runtime.version().map(dotted),
+        no_decoding: runtime.decodes().err().map(|e| e.to_string()),
+    })
+}
+
 impl AmfRuntime {
+    /// The runtime's own version, when it tells.
+    fn version(&self) -> Option<u64> {
+        // SAFETY: the export's signature, and a place for its answer.
+        unsafe {
+            let ask = self.lib.get::<FnAmfQueryVersion>(b"AMFQueryVersion").ok()?;
+            let mut version = 0;
+            (ask(&raw mut version) == AMF_OK).then_some(version)
+        }
+    }
+
     /// Whether this runtime's decoders are to be trusted with a stream.
     #[cfg(not(windows))]
     pub(crate) fn decodes(&self) -> Result<()> {
-        // SAFETY: the export's signature, and a place for its answer.
-        let version = unsafe {
-            let Ok(ask) = self.lib.get::<FnAmfQueryVersion>(b"AMFQueryVersion") else {
-                return Ok(());
-            };
-            let mut version = 0;
-            if ask(&raw mut version) != AMF_OK {
-                return Ok(());
-            }
-            version
-        };
-        if version < DECODES_FROM {
+        if let Some(version) = self.version()
+            && version < DECODES_FROM
+        {
             bail!(
-                "AMF {}.{}.{} is older than 1.4.34, and such a runtime can decode wrongly on Linux",
-                version >> 48,
-                (version >> 32) & 0xFFFF,
-                (version >> 16) & 0xFFFF
+                "AMF {} is older than 1.4.34, and such a runtime can decode wrongly on Linux",
+                dotted(version)
             );
         }
         Ok(())

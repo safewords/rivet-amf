@@ -809,7 +809,6 @@ pub(crate) type FnAmfInit = unsafe extern "C" fn(u64, *mut *mut c_void) -> AmfRe
 
 /// `AMF_RESULT AMF_CDECL_CALL AMFQueryVersion(amf_uint64 *pVersion)`: the
 /// runtime's own version (`core/Factory.h:96` the export, `:106` the typedef).
-#[cfg_attr(windows, allow(dead_code))]
 pub(crate) type FnAmfQueryVersion = unsafe extern "C" fn(*mut u64) -> AmfResult;
 
 // ─── Compile-time layout proof ───────────────────────────────────────
