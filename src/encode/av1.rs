@@ -14,7 +14,7 @@ use std::ffi::c_void;
 use super::{
     AMF_COLOR_BIT_DEPTH_8, AMF_COLOR_BIT_DEPTH_10, CodecPlan, amf_color_bit_depth_for,
     amf_color_profile_for, frame_rate_rational, qvbr_bitrate_ceiling, set_bool_property,
-    set_int_property, set_rate_property, transfer_to_h273,
+    set_default_int_property, set_int_property, set_rate_property, transfer_to_h273,
 };
 use backend::encode::{AUTO_FROM_TARGET, EncoderConfig};
 use backend::tuning::{self, AmfQualityPreset, AmfRateControl};
@@ -228,7 +228,8 @@ pub(super) unsafe fn apply_av1_properties(
         set_int_property(encoder, AV1_TILES_PER_FRAME, i64::from(tp.tiles_per_frame))?;
         // Frame-level output — one buffer per frame, which is what the MP4
         // muxer's AV1 sample builder expects.
-        set_int_property(encoder, AV1_OUTPUT_MODE, AV1_OUTPUT_MODE_FRAME)?;
+        // The older encoder of the runtime does not know it.
+        set_default_int_property(encoder, AV1_OUTPUT_MODE, AV1_OUTPUT_MODE_FRAME);
 
         // Bit depth + colour signalling. The bit-depth enum is the literal
         // depth (8 / 10, `ColorSpace.h:106-107`). Input and output profiles

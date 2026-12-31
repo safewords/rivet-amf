@@ -8,6 +8,11 @@ AMD's video circuits, through the AMF runtime, for
 - **`amf::AmfDecoder`**: H.264, HEVC, VP9 and AV1, 8 and 10 bits. What a card
   has is asked of the runtime (`amf::decode::probe_decode_caps`).
 
+On Linux an old card needs the right version. An RX 550 (Polaris 12) decodes H.264
+and H.265 with AMF 26.20 over Mesa's Vulkan driver, and encodes H.264 with AMF
+1.4.29 or 1.4.32 over AMD's own. Those two decode wrongly without an error, so a
+runtime older than 1.4.34 is not decoded with there.
+
 They are an `Encoder` and a `Decoder` of `rivet-backend`. The runtime is loaded
 at run time (`libamfrt64.so.1`, `amfrt64.dll`): there is no SDK to install, and
 it builds on Linux, Windows and macOS. On a host with several AMD cards, the

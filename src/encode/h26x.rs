@@ -62,25 +62,22 @@
 //! `HevcColorBitDepth = 10`, `:200`). A 10-bit H.264 request is refused by
 //! name, as it is on QSV.
 //!
-//! **Not verified on hardware.** The only AMD silicon on the development box
-//! is the Ryzen desktop iGPU. What *is* proven: every vtable slot and struct
-//! offset against the header (`ffi.rs`), every property name and enum value
-//! by citation here, the parameter mapping and level tables by unit test,
-//! the property-storage ABI (`SetProperty` / `GetProperty` / `HasProperty` /
-//! `QueryInterface`) against the installed `amfrt64.dll`, and that a job on
-//! this box fails through to the next tier with a clear log line.
+//! What has run on hardware is in the module docs of `encode/mod.rs`. Every
+//! vtable slot and struct offset is checked against the header (`ffi.rs`),
+//! every property name and enum value is cited here, and the parameter mapping
+//! and level tables have unit tests.
 
 use anyhow::{Result, bail};
 use std::ffi::c_void;
 
 use super::{
     AMF_COLOR_BIT_DEPTH_8, AMF_COLOR_BIT_DEPTH_10, CodecPlan, amf_color_bit_depth_for,
-    amf_color_profile_for, frame_rate_rational, set_bool_property, set_int_property,
-    set_rate_property, transfer_to_h273,
+    amf_color_profile_for, frame_rate_rational, set_bool_property, set_default_int_property,
+    set_int_property, set_rate_property, transfer_to_h273,
 };
 use backend::encode::{AUTO_FROM_TARGET, EncoderConfig};
 use backend::tuning::{self, AmfQualityPreset, AmfRateControl};
-use frame::{PixelFormat, VideoCodec};
+use frame::{ColorMetadata, PixelFormat, TransferFn, VideoCodec};
 
 // ─── Component ids ────────────────────────────────────────────────
 
@@ -572,7 +569,8 @@ pub(super) unsafe fn apply_avc_properties(
         // No B pictures: display order is coding order (see the module doc).
         set_int_property(encoder, AVC_B_PIC_PATTERN, 0)?;
         set_int_property(encoder, AVC_IDR_PERIOD, gop)?;
-        set_int_property(encoder, AVC_OUTPUT_MODE, AVC_OUTPUT_MODE_FRAME)?;
+        // The older encoder of the runtime does not know it.
+        set_default_int_property(encoder, AVC_OUTPUT_MODE, AVC_OUTPUT_MODE_FRAME);
 
         // Rate control.
         let ceiling = qvbr_bitrate_ceiling(
@@ -621,20 +619,23 @@ pub(super) unsafe fn apply_avc_properties(
         set_int_property(encoder, AVC_QP_P, i64::from(q.qp_p))?;
         set_int_property(encoder, AVC_QP_B, i64::from(q.qp_p))?;
 
-        // Colour. 8-bit only for AVC (`check_h26x_format`); the VUI gets the
-        // range through the bool and the matrix through the profile.
-        set_int_property(encoder, AVC_COLOR_BIT_DEPTH, AMF_COLOR_BIT_DEPTH_8)?;
+        // Colour. 8-bit only for AVC (`check_h26x_format`).
+        // The older encoder of the runtime knows 8 bits only and has no name
+        // for them.
+        set_default_int_property(encoder, AVC_COLOR_BIT_DEPTH, AMF_COLOR_BIT_DEPTH_8);
         let cm = &config.color_metadata;
-        let profile = amf_color_profile_for(cm.matrix_coefficients, cm.full_range);
-        let transfer = transfer_to_h273(cm.transfer);
-        let primaries = i64::from(cm.colour_primaries);
         set_bool_property(encoder, AVC_FULL_RANGE_COLOR, cm.full_range)?;
-        set_int_property(encoder, AVC_INPUT_COLOR_PROFILE, profile)?;
-        set_int_property(encoder, AVC_INPUT_TRANSFER_CHAR, transfer)?;
-        set_int_property(encoder, AVC_INPUT_COLOR_PRIMARIES, primaries)?;
-        set_int_property(encoder, AVC_OUTPUT_COLOR_PROFILE, profile)?;
-        set_int_property(encoder, AVC_OUTPUT_TRANSFER_CHAR, transfer)?;
-        set_int_property(encoder, AVC_OUTPUT_COLOR_PRIMARIES, primaries)?;
+        if let Err(e) = name_avc_colours(encoder, cm) {
+            // Nor for the colours. An SDR stream may leave them to its
+            // container; an HDR one that does not say so is shown wrong.
+            let sdr = !matches!(cm.transfer, TransferFn::St2084 | TransferFn::AribStdB67)
+                && cm.colour_primaries != 9
+                && !matches!(cm.matrix_coefficients, 9 | 10);
+            if !sdr {
+                return Err(e);
+            }
+            tracing::debug!(error = %e, "AMF H.264: the stream does not name its colours");
+        }
 
         Ok(format!(
             "profile=High level={} qp_i={} qp_p={} qvbr_level={} rc={} preset={:?} ceiling_bps={ceiling} gop={gop}",
@@ -645,6 +646,22 @@ pub(super) unsafe fn apply_avc_properties(
             rc_summary(cbr, q.rc),
             q.preset
         ))
+    }
+}
+
+/// The colours an H.264 stream names, but for its range. The matrix goes
+/// through the profile.
+unsafe fn name_avc_colours(encoder: *mut c_void, cm: &ColorMetadata) -> Result<()> {
+    unsafe {
+        let profile = amf_color_profile_for(cm.matrix_coefficients, cm.full_range);
+        let transfer = transfer_to_h273(cm.transfer);
+        let primaries = i64::from(cm.colour_primaries);
+        set_int_property(encoder, AVC_INPUT_COLOR_PROFILE, profile)?;
+        set_int_property(encoder, AVC_INPUT_TRANSFER_CHAR, transfer)?;
+        set_int_property(encoder, AVC_INPUT_COLOR_PRIMARIES, primaries)?;
+        set_int_property(encoder, AVC_OUTPUT_COLOR_PROFILE, profile)?;
+        set_int_property(encoder, AVC_OUTPUT_TRANSFER_CHAR, transfer)?;
+        set_int_property(encoder, AVC_OUTPUT_COLOR_PRIMARIES, primaries)
     }
 }
 
@@ -687,7 +704,8 @@ pub(super) unsafe fn apply_hevc_properties(
             HEVC_HEADER_INSERTION_MODE,
             HEVC_HEADER_INSERTION_MODE_IDR_ALIGNED,
         )?;
-        set_int_property(encoder, HEVC_OUTPUT_MODE, HEVC_OUTPUT_MODE_FRAME)?;
+        // The older encoder of the runtime does not know it.
+        set_default_int_property(encoder, HEVC_OUTPUT_MODE, HEVC_OUTPUT_MODE_FRAME);
 
         let ceiling = qvbr_bitrate_ceiling(
             config.width,

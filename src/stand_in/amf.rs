@@ -7,7 +7,9 @@
 //! `STANDIN_AMF` (`polaris12,navi33`), and what each has is its generation's:
 //!
 //! - polaris12 codes H.264 and 8-bit HEVC, has no quality VBR, and decodes
-//!   H.264 and HEVC;
+//!   H.264 and HEVC. As on a real one, its H.264 encoder does not know some of
+//!   the newer properties, and it has decoders for VP9 and AV1 that take
+//!   nothing, as only their capabilities tell;
 //! - navi33 codes and decodes everything, AV1 too.
 //!
 //! It keeps the runtime's rules: properties by name, type and range, and most
@@ -27,6 +29,7 @@ type Obj = *mut Object;
 type Rc = i32;
 
 const OK: Rc = 0;
+const FAIL: Rc = 1;
 const INVALID_ARG: Rc = 4;
 const NO_INTERFACE: Rc = 8;
 const NOT_FOUND: Rc = 11;
@@ -85,6 +88,8 @@ enum What {
     Component(Mutex<Component>),
     Buffer(Mutex<Data>),
     Surface(Mutex<Data>),
+    /// Of a component: whether the card has it.
+    Caps(bool),
     /// Belongs to its surface: which one, and 2 for Y or 3 for UV.
     Plane(usize, i32),
 }
@@ -125,6 +130,8 @@ struct Component {
     ended: bool,
     /// The rest of a sample is wanted, by a submission of nothing.
     more: bool,
+    /// Its first picture was refused, and so is every other.
+    dead: bool,
 }
 
 static HOOKS: Mutex<Option<Hooks>> = Mutex::new(None);
@@ -133,6 +140,8 @@ static KEPT: AtomicIsize = AtomicIsize::new(0);
 /// The rate control method of the last encoder to start, and its card.
 static LAST: Mutex<(i64, i64)> = Mutex::new((-1, -1));
 static REFUSED: AtomicUsize = AtomicUsize::new(0);
+/// The hardware sessions asked for on an old card.
+static SESSIONS: AtomicUsize = AtomicUsize::new(0);
 
 fn misuse(text: impl Into<String>) {
     MISUSE.lock().unwrap().push(text.into());
@@ -229,6 +238,14 @@ table!(
     20 = drain,
     22 = submit,
     23 = output,
+    26 = caps_of,
+);
+table!(
+    caps_table,
+    0 = acquire,
+    1 = release,
+    2 = query,
+    13 = caps_kind,
 );
 table!(
     buffer_table,
@@ -335,7 +352,7 @@ unsafe extern "system" fn release(p: Obj) -> std::ffi::c_long {
                 drop(unsafe { Box::from_raw(plane as Obj) });
             }
         }
-        What::Buffer(_) => {}
+        What::Buffer(_) | What::Caps(_) => {}
         What::Plane(..) => misuse("a plane released"),
     }
     KEPT.fetch_sub(1, Ordering::SeqCst);
@@ -487,6 +504,12 @@ unsafe extern "system" fn set(p: Obj, name: *const u32, v: Variant) -> Rc {
         check(kind != 7 || v.value[0] >> 32 != 0, "a rate over nothing");
         check(c.coder == 0, "a property set after Init");
         let old = chips()[c.card].starts_with("polaris");
+        let newer = matches!(name.as_str(), "OutputMode" | "ColorBitDepth")
+            || name.starts_with("InColor")
+            || name.starts_with("OutColor");
+        if old && c.id.ends_with("AVC") && newer {
+            return INVALID_ARG;
+        }
         if old && name.ends_with("RateControlMethod") && number == 4 {
             return INVALID_ARG;
         }
@@ -515,6 +538,13 @@ unsafe extern "system" fn has(p: Obj, name: *const u32) -> u8 {
 }
 
 struct Factory(usize);
+/// `STANDIN_AMF_RELEASE`: the third number of its version, 36 if not set.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn AMFQueryVersion(out: *mut u64) -> Rc {
+    let release = std::env::var("STANDIN_AMF_RELEASE").map_or(36, |r| r.parse().unwrap());
+    unsafe { *out = 0x0001_0004_0000_0000 | (release << 16) };
+    OK
+}
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn AMFInit(version: u64, out: *mut usize) -> Rc {
     static FACTORY: std::sync::OnceLock<Factory> = std::sync::OnceLock::new();
@@ -669,7 +699,8 @@ unsafe extern "system" fn create_component(
     let has = match id.as_str() {
         "AMFVideoEncoderVCE_AVC" | "AMFVideoEncoderHW_HEVC" => true,
         "AMFVideoDecoderUVD_H264_AVC" | "AMFVideoDecoderHW_H265_HEVC" => true,
-        "AMFVideoEncoderHW_AV1" | "AMFVideoDecoderHW_AV1" | "AMFVideoDecoderHW_VP9" => !old,
+        "AMFVideoDecoderHW_AV1" | "AMFVideoDecoderHW_VP9" => true,
+        "AMFVideoEncoderHW_AV1" => !old,
         _ => {
             misuse(format!("no component is called {id}"));
             false
@@ -698,6 +729,7 @@ unsafe extern "system" fn create_component(
         finished: false,
         ended: false,
         more: false,
+        dead: false,
     };
     unsafe { *out = make(component_table(), What::Component(Mutex::new(component))) };
     OK
@@ -723,7 +755,7 @@ unsafe extern "system" fn init(p: Obj, format: i32, w: i32, h: i32) -> Rc {
         };
         let depth = if deep { 10 } else { 8 };
         check(
-            number("ColorBitDepth") == depth,
+            number("ColorBitDepth") == depth || (old && avc),
             "a depth that is not the format's",
         );
         *LAST.lock().unwrap() = (number("RateControlMethod"), c.card as i64);
@@ -733,6 +765,24 @@ unsafe extern "system" fn init(p: Obj, format: i32, w: i32, h: i32) -> Rc {
     c.format = format;
     c.size = [w as usize, h as usize];
     if c.coder == 0 { INVALID_ARG } else { OK }
+}
+
+/// Whether the card has the circuits of a component.
+fn has_circuits(c: &Component) -> bool {
+    let old = chips()[c.card].starts_with("polaris");
+    !old || !(c.id.ends_with("AV1") || c.id.ends_with("VP9"))
+}
+unsafe extern "system" fn caps_of(p: Obj, out: *mut usize) -> Rc {
+    let has = has_circuits(&*lock!(p, Component));
+    unsafe { *out = make(caps_table(), What::Caps(has)) };
+    OK
+}
+unsafe extern "system" fn caps_kind(p: Obj) -> i32 {
+    match unsafe { &(*p).what } {
+        What::Caps(true) => 0,
+        What::Caps(false) => -1,
+        _ => panic!("not capabilities"),
+    }
 }
 
 unsafe extern "system" fn component_terminate(p: Obj) -> Rc {
@@ -764,6 +814,14 @@ unsafe extern "system" fn submit(p: Obj, input: Obj) -> Rc {
         return OK;
     }
     check(!c.more, "a sample submitted again instead of nothing");
+    // The driver gave a handle that is in use.
+    if c.encodes && c.taken == 0 && chips()[c.card].starts_with("polaris") {
+        check(!c.dead, "input to an encoder that did not start");
+        c.dead = SESSIONS.fetch_add(1, Ordering::SeqCst).is_multiple_of(2);
+        if c.dead {
+            return FAIL;
+        }
+    }
     if c.queue.len() >= 3 {
         REFUSED.fetch_add(1, Ordering::SeqCst);
         return INPUT_FULL;

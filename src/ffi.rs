@@ -116,7 +116,7 @@ pub(crate) fn result_name(rc: AmfResult) -> &'static str {
 // ─── Version (core/Version.h:45-57) ──────────────────────────────────
 
 /// `AMF_MAKE_FULL_VERSION` (`core/Version.h:45`).
-const fn amf_make_version(major: u64, minor: u64, release: u64, build: u64) -> u64 {
+pub(crate) const fn amf_make_version(major: u64, minor: u64, release: u64, build: u64) -> u64 {
     (major << 48) | (minor << 32) | (release << 16) | build
 }
 
@@ -188,7 +188,10 @@ pub(crate) const RING_SIZE: usize = 4;
 // ("returned by AMFComponent::SubmitInput if input queue is full",
 // core/Result.h:90): the caller should drain at least one output packet and
 // retry. Bounded so a stuck driver cannot spin us forever.
-pub(crate) const INPUT_FULL_MAX_RETRIES: u32 = 16;
+/// How long a full queue may stay full. Other jobs on the card keep it busy
+/// for hundreds of milliseconds, an old one with several of them for more.
+pub(crate) const INPUT_FULL_TIMEOUT: std::time::Duration =
+    std::time::Duration::from_millis(if cfg!(test) { 100 } else { 10_000 });
 pub(crate) const INPUT_FULL_BACKOFF_MS_INITIAL: u64 = 1;
 pub(crate) const INPUT_FULL_BACKOFF_MS_MAX: u64 = 16;
 
@@ -638,8 +641,8 @@ pub(crate) struct AmfComponentVtbl {
     pub(crate) get_context: Slot,
     /// `components/Component.h:181`
     pub(crate) set_output_data_allocator_cb: Slot,
-    /// `components/Component.h:183`
-    pub(crate) get_caps: Slot,
+    /// `components/Component.h:183`: `GetCaps(pThis, AMFCaps**)`
+    pub(crate) get_caps: unsafe extern "system" fn(*mut c_void, *mut *mut c_void) -> AmfResult,
     /// `components/Component.h:184`
     pub(crate) optimize: Slot,
 }
@@ -647,6 +650,29 @@ pub(crate) struct AmfComponentVtbl {
 #[repr(C)]
 pub(crate) struct AmfComponentObj {
     pub(crate) vtbl: *const AmfComponentVtbl,
+}
+
+// ─── AMFCaps (components/ComponentCaps.h:135-162) ────────────────────
+
+/// `AMF_ACCEL_NOT_SUPPORTED` (`components/ComponentCaps.h:48`).
+pub(crate) const AMF_ACCEL_NOT_SUPPORTED: i32 = -1;
+
+/// What a component can do on this card.
+#[repr(C)]
+pub(crate) struct AmfCapsVtbl {
+    /// `core/Interface.h:79-81` + `components/ComponentCaps.h:141-150`
+    pub(crate) ps: AmfPropertyStorageVtbl,
+    /// `components/ComponentCaps.h:154`: `AMF_ACCELERATION_TYPE GetAccelerationType(pThis)`
+    pub(crate) get_acceleration_type: unsafe extern "system" fn(*mut c_void) -> i32,
+    /// `components/ComponentCaps.h:155`
+    pub(crate) get_input_caps: Slot,
+    /// `components/ComponentCaps.h:156`
+    pub(crate) get_output_caps: Slot,
+}
+
+#[repr(C)]
+pub(crate) struct AmfCapsObj {
+    pub(crate) vtbl: *const AmfCapsVtbl,
 }
 
 // ─── AMFData (core/Data.h:128-164) ───────────────────────────────────
@@ -781,6 +807,11 @@ pub(crate) struct AmfPlaneObj {
 /// is `__cdecl` (`core/Platform.h:121`).
 pub(crate) type FnAmfInit = unsafe extern "C" fn(u64, *mut *mut c_void) -> AmfResult;
 
+/// `AMF_RESULT AMF_CDECL_CALL AMFQueryVersion(amf_uint64 *pVersion)`: the
+/// runtime's own version (`core/Factory.h:96` the export, `:106` the typedef).
+#[cfg_attr(windows, allow(dead_code))]
+pub(crate) type FnAmfQueryVersion = unsafe extern "C" fn(*mut u64) -> AmfResult;
+
 // ─── Compile-time layout proof ───────────────────────────────────────
 //
 // Every slot this module calls, pinned to `header slot index × 8`. The slot
@@ -867,7 +898,12 @@ const _: () = {
     slot_is!(AmfComponentVtbl, flush, 21); // Component.h:176
     slot_is!(AmfComponentVtbl, submit_input, 22); // Component.h:178
     slot_is!(AmfComponentVtbl, query_output, 23); // Component.h:179
+    slot_is!(AmfComponentVtbl, get_caps, 26); // Component.h:183
     slot_is!(AmfComponentVtbl, optimize, 27); // Component.h:184
+
+    // AMFCaps (ComponentCaps.h:135-162): 16 slots.
+    assert!(std::mem::size_of::<AmfCapsVtbl>() == 16 * PTR);
+    slot_is!(AmfCapsVtbl, get_acceleration_type, 13); // ComponentCaps.h:154
 
     // AMFData (Data.h:131-162): 23 slots.
     assert!(std::mem::size_of::<AmfDataVtbl>() == 23 * PTR);

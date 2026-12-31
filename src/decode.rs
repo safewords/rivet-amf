@@ -41,8 +41,15 @@
 //! HEVC Main 10 (P010) decode byte-for-byte equal to the in-tree `h26x`
 //! software decoders — `tests/amf_decode_pixels.rs` in `rivet-codec`. What this GPU cannot decode is
 //! learned from the runtime, not assumed: [`probe_decode_caps`] tries
-//! `CreateComponent` for each decoder id once, and `rivet capabilities` /
-//! the dispatch report exactly that.
+//! `CreateComponent` for each decoder id once and asks the component's
+//! `GetCaps`, and `rivet capabilities` / the dispatch report exactly that.
+//!
+//! The same clips are equal on a Radeon RX 550 (Polaris 12) on Linux, with
+//! AMF 1.5.3 over Mesa's Vulkan driver. There the runtime makes an AV1 and a
+//! VP9 component too, though the card has no circuits for them, and refuses
+//! the first sample: only `GetCaps` tells. AMF 1.4.29 and 1.4.32 over AMD's
+//! own Vulkan driver give wrong pictures on that card and no error, so on
+//! Linux a runtime older than 1.4.34 is not decoded with (`runtime.rs`).
 
 #![allow(
     clippy::wildcard_imports,
@@ -144,13 +151,22 @@ fn probe(dev: &gpu::cards::GpuDevice) -> Vec<&'static str> {
             return Vec::new();
         }
     };
+    if let Err(e) = runtime.decodes() {
+        tracing::info!(gpu = %dev.name, "AMF decode probe: {e}");
+        return Vec::new();
+    }
     let mut caps = Vec::new();
     for (codec, id) in CODECS {
         // SAFETY: the component is released before the runtime it came from.
         match unsafe { runtime.create_component(id) } {
             Ok(component) => {
+                let has = unsafe { card_has(component) };
                 unsafe { release_component(component) };
-                caps.push(*codec);
+                if has {
+                    caps.push(*codec);
+                } else {
+                    tracing::info!(gpu = %dev.name, codec, "AMF decode probe: not on this card");
+                }
             }
             Err(e) => {
                 tracing::info!(gpu = %dev.name, codec, error = %e, "AMF decode probe: no component");
@@ -159,6 +175,25 @@ fn probe(dev: &gpu::cards::GpuDevice) -> Vec<&'static str> {
     }
     tracing::info!(gpu = %dev.name, ?caps, "AMF decode probe");
     caps
+}
+
+/// Whether the card has the circuits for a component. The runtime makes some
+/// components on every card, and refuses the first sample on the cards that
+/// lack them; their capabilities say so beforehand. A runtime that does not
+/// tell is taken at its word that the component is there.
+unsafe fn card_has(component: *mut c_void) -> bool {
+    unsafe {
+        let vt = &*(*component.cast::<AmfComponentObj>()).vtbl;
+        let mut caps: *mut c_void = ptr::null_mut();
+        let rc = (vt.get_caps)(component, &raw mut caps);
+        if rc != AMF_OK || caps.is_null() {
+            tracing::debug!(code = rc, "AMF GetCaps told nothing");
+            return true;
+        }
+        let kind = ((*(*caps.cast::<AmfCapsObj>()).vtbl).get_acceleration_type)(caps);
+        release(caps);
+        kind != AMF_ACCEL_NOT_SUPPORTED
+    }
 }
 
 /// The codecs some AMD GPU on this host decodes through AMF (probed), in
@@ -193,8 +228,6 @@ pub fn card_supports(codec_lower: &str, vendor_index: u32) -> bool {
 
 /// How long `finish` waits for the frames still in flight after `Drain`.
 const FLUSH_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
-/// Bounded `AMF_INPUT_FULL` retry, as in the encoder.
-const INPUT_FULL_MAX_RETRIES: u32 = 64;
 
 /// What ended a drain pass.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -240,10 +273,15 @@ impl AmfDecoder {
         let ten_bit = matches!(info.pixel_format, PixelFormat::Yuv420p10le);
 
         let runtime = AmfRuntime::open(vendor_index)?;
+        runtime.decodes()?;
         unsafe {
             let decoder = runtime.create_component(decoder_id).map_err(|e| {
                 e.context("this GPU has no such decode block the AMF runtime drives")
             })?;
+            if !card_has(decoder) {
+                release_component(decoder);
+                bail!("this GPU has no {codec} decode block the AMF runtime drives");
+            }
 
             // Presentation-order timestamps (the default, said explicitly).
             if let Err(e) = set_int_property(decoder, TIMESTAMP_MODE, TS_PRESENTATION) {
@@ -486,13 +524,14 @@ impl Decoder for AmfDecoder {
             // the error says so for the caller (the VP9 guard, the
             // dispatcher's fallback) to continue elsewhere.
             let mut attempt = 0u32;
+            let started = std::time::Instant::now();
             let mut input = buf;
             loop {
                 let rc = (decoder_vt.submit_input)(self.decoder, input);
                 match rc {
                     AMF_OK | AMF_NEED_MORE_INPUT => break,
                     AMF_INPUT_FULL | AMF_DECODER_NO_FREE_SURFACES | AMF_REPEAT => {
-                        if attempt >= INPUT_FULL_MAX_RETRIES {
+                        if started.elapsed() >= INPUT_FULL_TIMEOUT {
                             release(buf);
                             self.failed = true;
                             bail!(
@@ -591,9 +630,9 @@ mod tests {
         assert!(supports("h265") && !supports("mpeg2"));
     }
 
-    /// The probe on this machine: prints the verdict, and on a host with an
-    /// AMD GPU the runtime drives, H.264 and HEVC must be in it (every AMF
-    /// generation decodes those); `host_supports` agrees with it. On
+    /// The probe on this machine: prints the verdict, and where an AMD card
+    /// decodes anything, H.264 and HEVC must be in it (every AMF generation
+    /// decodes those); `host_supports` agrees with it. On
     /// hardware this loads the AMF runtime, so it holds the shared HW lock.
     #[test]
     fn probe_on_this_machine() {
@@ -603,7 +642,8 @@ mod tests {
         let amd = gpu::cards::detect_gpus()
             .iter()
             .any(|g| g.vendor == gpu::cards::GpuVendor::Amd);
-        if amd && AmfRuntime::open(0).is_ok() {
+        // A driver without what the runtime decodes with leaves it nothing.
+        if amd && !caps.is_empty() {
             assert!(caps.contains(&"h264") && caps.contains(&"hevc"), "{caps:?}");
         }
         for c in caps {

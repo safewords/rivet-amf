@@ -62,12 +62,15 @@
 //!
 //! # Verification status
 //!
-//! The development box has no AMF-capable silicon (its Ryzen desktop iGPU
-//! answers `AMF_NOT_FOUND` at `InitDX11`), so no component here has encoded
-//! a frame on hardware. What is proven, and how, is in the module docs of
-//! `crate::ffi` (layout, by compile-time offset assertion) and `h26x.rs`
-//! (names and values, by header citation; ABI, against the installed
-//! runtime; fall-through, by running a job on this box).
+//! H.264 encodes on a Radeon RX 550 (Polaris 12) on Linux with AMF 1.4.29 and
+//! 1.4.32 over AMD's own Vulkan driver, and the software decoder reads the
+//! pictures back (`tests/amf_encode_pixels.rs` in `rivet-codec`). That runtime
+//! has no HEVC encoder for the card, and newer ones have no encoder for it at
+//! all. Its older encoder lacks some of the properties set here; those that
+//! only repeat a default may be refused (`set_default_int_property`). H.264
+//! and HEVC have also run on a Ryzen 9 9950X's graphics on Windows. The layout
+//! is asserted at compile time (`crate::ffi`), and the names and values are
+//! cited from the headers (`h26x.rs`).
 
 #![allow(
     clippy::wildcard_imports,
@@ -223,7 +226,7 @@ impl AmfEncoder {
     /// When AMF does not encode the codec, the format or the rate is one it
     /// does not take, its library cannot be loaded, or the card refuses the
     /// session.
-    pub fn new(config: EncoderConfig, gpu_vendor_index: u32) -> Result<Self> {
+    pub fn new(mut config: EncoderConfig, gpu_vendor_index: u32) -> Result<Self> {
         // A constant rate (`rate=cbr`) is coded as the component's CBR method
         // (`h26x::cbr_properties`); an average rate is refused by name
         // (software tier only).
@@ -261,10 +264,14 @@ impl AmfEncoder {
                                 error = %format!("{e:#}"),
                                 "this AMD chip did not start with quality VBR; encoding at a constant QP"
                             );
+                            config = constant;
                             encoder
                         }
                         // It was not the rate control.
-                        Err(_) => return Err(e),
+                        Err(constant) => {
+                            tracing::debug!(error = %format!("{constant:#}"), "nor at a constant QP");
+                            return Err(e);
+                        }
                     }
                 }
                 Err(e) => return Err(e),
@@ -304,6 +311,18 @@ impl AmfEncoder {
                 runtime,
             })
         }
+    }
+
+    /// A new component in the place of one that has coded nothing.
+    fn restart(&mut self) -> Result<()> {
+        if let Some(session) = &mut self.session {
+            unsafe {
+                let format = session.surface_format;
+                let new = start_component(&self.runtime, &self.plan, &self.config, format)?;
+                release_component(std::mem::replace(&mut session.encoder, new));
+            }
+        }
+        Ok(())
     }
 
     fn encode_one(&mut self, frame: &VideoFrame) -> Result<()> {
@@ -519,7 +538,24 @@ impl Encoder for AmfEncoder {
                 frame.format
             );
         }
-        self.encode_one(frame)
+        if self.frame_counter > 0 {
+            return self.encode_one(frame);
+        }
+        // The hardware session begins with the first picture. AMD's Linux
+        // driver can give two of one process the same handle, and the kernel
+        // refuses the second. A component that was refused never works.
+        let mut tries = 1;
+        loop {
+            match self.encode_one(frame) {
+                Err(e) if e.is::<SessionRefused>() && tries < SESSION_TRIES => {
+                    tries += 1;
+                    tracing::debug!(error = %e, "AMF: starting the encoder again");
+                    std::thread::sleep(std::time::Duration::from_millis(5));
+                    self.restart()?;
+                }
+                outcome => return outcome,
+            }
+        }
     }
 
     fn flush(&mut self) -> Result<()> {
@@ -561,15 +597,31 @@ unsafe fn mark_key_frame(surface: *mut c_void, plan: &CodecPlan) -> Result<()> {
     }
 }
 
+/// How many components may be started for one encoder.
+const SESSION_TRIES: u32 = 20;
+
+/// `SubmitInput` answered `AMF_FAIL`: from a first picture, that the hardware
+/// session did not begin.
+#[derive(Debug)]
+struct SessionRefused;
+
+impl std::fmt::Display for SessionRefused {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "AMF SubmitInput failed: {AMF_FAIL} (AMF_FAIL)")
+    }
+}
+
+impl std::error::Error for SessionRefused {}
+
 /// Submit `guard.as_ptr()` to the encoder, retrying on transient
 /// back-pressure statuses. On success the guard is marked as transferred
 /// and its `Drop` becomes a no-op (the encoder's internal ref now owns the
 /// surface lifetime). On hard failure the guard's `Drop` releases our
 /// caller-held ref exactly once.
 ///
-/// Retry policy: bounded at `INPUT_FULL_MAX_RETRIES` attempts with
-/// exponential backoff from `INPUT_FULL_BACKOFF_MS_INITIAL` ms capped at
-/// `INPUT_FULL_BACKOFF_MS_MAX` ms, with a drain pass between attempts.
+/// Retry policy: for `INPUT_FULL_TIMEOUT`, with exponential backoff from
+/// `INPUT_FULL_BACKOFF_MS_INITIAL` ms capped at `INPUT_FULL_BACKOFF_MS_MAX` ms,
+/// and a drain pass between attempts.
 unsafe fn submit_with_backpressure(
     packets: &mut Vec<EncodedPacket>,
     encoder: *mut c_void,
@@ -580,7 +632,8 @@ unsafe fn submit_with_backpressure(
     unsafe {
         let encoder_vt = &*(*encoder.cast::<AmfComponentObj>()).vtbl;
         let mut backoff_ms = INPUT_FULL_BACKOFF_MS_INITIAL;
-        for attempt in 0..=INPUT_FULL_MAX_RETRIES {
+        let started = std::time::Instant::now();
+        for attempt in 0u32.. {
             let rc = (encoder_vt.submit_input)(encoder, guard.as_ptr());
             match rc {
                 AMF_OK | AMF_NEED_MORE_INPUT => {
@@ -597,11 +650,11 @@ unsafe fn submit_with_backpressure(
                     // retry. The surface is NOT released here; the guard
                     // still owns the caller-held ref and the same pointer
                     // is handed back to the retry.
-                    if attempt == INPUT_FULL_MAX_RETRIES {
+                    if started.elapsed() >= INPUT_FULL_TIMEOUT {
                         tracing::warn!(
                             status = rc,
                             attempts = attempt + 1,
-                            "AMF SubmitInput backpressure exceeded retry budget — \
+                            "AMF SubmitInput backpressure lasted too long — \
                              surface still caller-owned, releasing via guard"
                         );
                         bail!(
@@ -624,6 +677,9 @@ unsafe fn submit_with_backpressure(
                         "AMF SubmitInput hard failure — surface still caller-owned, \
                          releasing via guard"
                     );
+                    if other == AMF_FAIL {
+                        return Err(SessionRefused.into());
+                    }
                     bail!("AMF SubmitInput failed: {other} ({})", result_name(other));
                 }
             }
