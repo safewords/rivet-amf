@@ -32,3 +32,4 @@ pub(crate) mod vulkan;
 
 pub use decode::AmfDecoder;
 pub use encode::AmfEncoder;
+pub use runtime::{Installed, installed, is_installed};
