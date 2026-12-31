@@ -85,6 +85,16 @@ pub(crate) unsafe fn set_int_property(obj: *mut c_void, name: &str, value: i64) 
     }
 }
 
+/// `SetProperty` to the value that is the default anyway, which a runtime
+/// that does not know the property may refuse.
+pub(crate) unsafe fn set_default_int_property(obj: *mut c_void, name: &str, value: i64) {
+    unsafe {
+        if let Err(e) = set_int_property(obj, name, value) {
+            tracing::debug!(error = %e, "AMF: left at its default");
+        }
+    }
+}
+
 /// `SetProperty(name, amf_bool)`.
 pub(crate) unsafe fn set_bool_property(obj: *mut c_void, name: &str, value: bool) -> Result<()> {
     unsafe {
@@ -155,14 +165,52 @@ pub(crate) struct AmfRuntime {
     #[cfg(not(windows))]
     _vulkan_device: Option<crate::vulkan::VulkanDevice>,
     /// Declared last: it provides the code behind every vtable pointer.
-    _lib: libloading::Library,
+    #[cfg_attr(windows, allow(dead_code))]
+    lib: libloading::Library,
 }
 
 // The context is thread-safe per the SDK's "Thread Safety" appendix; the
 // D3D11 device is a free-threaded COM object only this owner releases.
 unsafe impl Send for AmfRuntime {}
 
+/// The first runtime for Linux that is decoded with. 1.4.29 and 1.4.32 gave
+/// wrong pictures on a Polaris card and no error; those go through extensions
+/// of AMD's own Vulkan driver, and from 1.4.34 on AMF supports Mesa's.
+#[cfg(not(windows))]
+const DECODES_FROM: u64 = amf_make_version(1, 4, 34, 0);
+
 impl AmfRuntime {
+    /// Whether this runtime's decoders are to be trusted with a stream.
+    #[cfg(not(windows))]
+    pub(crate) fn decodes(&self) -> Result<()> {
+        // SAFETY: the export's signature, and a place for its answer.
+        let version = unsafe {
+            let Ok(ask) = self.lib.get::<FnAmfQueryVersion>(b"AMFQueryVersion") else {
+                return Ok(());
+            };
+            let mut version = 0;
+            if ask(&raw mut version) != AMF_OK {
+                return Ok(());
+            }
+            version
+        };
+        if version < DECODES_FROM {
+            bail!(
+                "AMF {}.{}.{} is older than 1.4.34, and such a runtime can decode wrongly on Linux",
+                version >> 48,
+                (version >> 32) & 0xFFFF,
+                (version >> 16) & 0xFFFF
+            );
+        }
+        Ok(())
+    }
+
+    #[cfg(windows)]
+    #[allow(clippy::unused_self, clippy::unnecessary_wraps)]
+    pub(crate) fn decodes(&self) -> Result<()> {
+        Ok(())
+    }
+
     /// `AMFInit` + `CreateContext` + bind to the `vendor_index`-th AMD GPU
     /// (`GpuDevice::vendor_index`, the vendor-local ordinal — not the global
     /// `index`). Fails cleanly, with the context released, when the GPU is
@@ -270,7 +318,7 @@ impl AmfRuntime {
                 _amd_device: amd_device,
                 #[cfg(not(windows))]
                 _vulkan_device: vulkan_device,
-                _lib: lib,
+                lib,
             })
         }
     }

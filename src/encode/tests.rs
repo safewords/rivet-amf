@@ -51,7 +51,6 @@ use super::{
     AmfWchar,
     CodecPlan,
     HEVC_PLAN,
-    INPUT_FULL_MAX_RETRIES,
     RING_SIZE,
     Slot,
     // surface.rs items
@@ -230,6 +229,10 @@ unsafe extern "system" fn mock_get_plane(_: *mut c_void, _: i32) -> *mut c_void 
     ptr::null_mut()
 }
 
+unsafe extern "system" fn mock_get_caps(_: *mut c_void, _: *mut *mut c_void) -> AmfResult {
+    crate::ffi::AMF_NOT_SUPPORTED
+}
+
 const fn mock_ps(
     release: unsafe extern "system" fn(*mut c_void) -> AmfLong,
 ) -> AmfPropertyStorageVtbl {
@@ -291,7 +294,7 @@ pub(super) static MOCK_COMPONENT_VTBL: AmfComponentVtbl = AmfComponentVtbl {
     query_output: mock_query_output,
     get_context: Slot::NULL,
     set_output_data_allocator_cb: Slot::NULL,
-    get_caps: Slot::NULL,
+    get_caps: mock_get_caps,
     optimize: Slot::NULL,
 };
 
@@ -475,11 +478,11 @@ fn test_amf_submit_hard_error_releases_through_guard() {
     );
 }
 
-/// Saturated forever → bail after `INPUT_FULL_MAX_RETRIES` + 1 attempts.
+/// Saturated forever → bail after `INPUT_FULL_TIMEOUT`.
 #[test]
 fn test_amf_submit_bounded_retry_budget() {
     mock_reset();
-    let n = INPUT_FULL_MAX_RETRIES as usize + 2;
+    let n = 10_000;
     set_submit_sequence(&vec![AMF_INPUT_FULL; n]);
     set_query_sequence(&vec![AMF_REPEAT; n]);
     let (mut surface, mut component) = make_mock_pair();
@@ -495,7 +498,7 @@ fn test_amf_submit_bounded_retry_budget() {
             result.is_err(),
             "stuck backpressure must eventually bail (not spin)"
         );
-        assert_eq!(submit_call_count() as u32, INPUT_FULL_MAX_RETRIES + 1);
+        assert!((4..n).contains(&submit_call_count()));
     }
     assert_eq!(surface_refcount(), 0);
 }
